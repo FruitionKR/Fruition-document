@@ -53,15 +53,60 @@ class DriftTest(unittest.TestCase):
                   '<tr><td>Mar 1, 2027</td><td>gpt-4o</td><td>Deprecated</td><td>gpt-6-sol</td><td>Sep 1, 2026</td></tr></table>')
         self.assertEqual(drift.deprecations('openai', models, openai),
                          ['`openai/gpt-4o`: Mar 1, 2027 | gpt-4o | Deprecated | gpt-6-sol | Sep 1, 2026'])
-        # Vertex 수명 표: 대체 모델이 비어 있으면 아직 종료 예정이 없는 모델이다.
+        # 종료일과 대체 모델이 모두 미정인 모델만 제외한다.
         gemini = ('<table><tr><th>Model ID</th><th>Release date</th><th>Retirement date</th><th>Replacement model ID</th></tr>'
-                  '<tr><td>gemini-3.5-flash-lite</td><td>July 21, 2026</td><td>July 21, 2027 or later</td><td></td></tr>'
+                  '<tr><td>gemini-3.5-flash-lite</td><td>July 21, 2026</td><td>No shutdown date announced</td><td></td></tr>'
                   '<tr><td>gemini-3.6-flash</td><td>July 21, 2026</td><td>November 19, 2026</td><td>gemini-3.8-flash</td></tr></table>')
         hits = drift.deprecations('gemini', models, gemini)
         self.assertEqual(len(hits), 1)
         self.assertIn('gemini-3.6-flash', hits[0])
         self.assertIn('표를 찾지 못함', drift.deprecations('gemini', models, '<p>moved</p>')[0])
-        self.assertIn('대체 모델 열을 찾지 못함', drift.deprecations('gemini', models, '<table><tr><td>a</td><td>b</td></tr></table>')[0])
+        self.assertIn('열을 찾지 못함', drift.deprecations('gemini', models, '<table><tr><td>a</td><td>b</td></tr></table>')[0])
+
+    def test_shutdown_without_replacement_is_reported(self):
+        page = ('<table><tr><th>Model</th><th>Shutdown date</th><th>Recommended replacement</th></tr>'
+                '<tr><td>gpt-4o</td><td>2026-12-01</td><td></td></tr></table>')
+        self.assertEqual(len(drift.deprecations('openai', [('openai', 'gpt-4o')], page)), 1)
+
+    def test_tables_do_not_share_column_positions_or_treat_data_as_headers(self):
+        page = ('<table><tr><th>Shutdown date</th><th>Model</th><th>Recommended replacement</th></tr>'
+                '<tr><td>2026-12-01</td><td>gpt-4o</td><td>No replacement available</td></tr></table>'
+                '<table><tr><th>Model</th><th>Recommended replacement</th><th>Shutdown date</th></tr>'
+                '<tr><td>old-model</td><td>gpt-4o</td><td>2026-12-01</td></tr></table>')
+        hits = drift.deprecations('openai', [('openai', 'gpt-4o')], page)
+        self.assertEqual(len(hits), 1)
+        self.assertIn('No replacement available', hits[0])
+
+    def test_gemini_official_markdown_tables(self):
+        page = """
+{% table %}
+  * Model
+  * Release date
+  * Shutdown date
+  * Recommended replacement
+  ---
+  * `gemini-current`
+  * November 18, 2026
+  * No shutdown date announced
+  *
+  ---
+  * `gemini-old`
+  * January 1, 2026
+  * December 1, 2026
+  * `gemini-current`
+    (recommended upgrade)
+{% /table %}
+"""
+        hits = drift.deprecations('gemini', [('gemini', 'gemini-current'), ('gemini', 'gemini-old')], page)
+        self.assertEqual(len(hits), 1)
+        self.assertIn('`gemini/gemini-old`', hits[0])
+        self.assertEqual(drift.DEPRECATION_URLS['gemini'], 'https://aistudio.google.com/docs/deprecations')
+
+    def test_unknown_table_with_catalog_model_warns_even_after_valid_table(self):
+        page = ('<table><tr><th>Model</th><th>Shutdown date</th><th>Recommended replacement</th></tr></table>'
+                '<table><tr><th>New layout</th></tr><tr><td>gpt-4o</td></tr></table>')
+        self.assertIn('페이지 구조 변경', drift.deprecations('openai', [('openai', 'gpt-4o')], page)[0])
+
 
 if __name__ == '__main__':
     unittest.main()
