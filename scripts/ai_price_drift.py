@@ -20,7 +20,7 @@ SEED = 'src/main/resources/db/migration/V70__seed_ai_model_prices.sql'
 LITELLM_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json'
 DEPRECATION_URLS = {
     'openai': 'https://developers.openai.com/api/docs/deprecations',
-    'gemini': 'https://ai.google.dev/gemini-api/docs/deprecations',
+    'gemini': 'https://aistudio.google.com/docs/deprecations',
 }
 ISSUE_TITLE = 'chore: AI 모델 단가·폐기 일정 주간 점검 결과'
 # LiteLLM 키. OpenAI·Anthropic은 모델 id 그대로, Gemini(AI Studio)는 gemini/ 접두사다.
@@ -33,7 +33,8 @@ FIELDS = {
     'cache_read': 'cache_read_input_token_cost',
     'cache_write': 'cache_creation_input_token_cost',
 }
-NO_SHUTDOWN = 'No shutdown date announced'
+# 공급사 표의 대체 모델 열은 위치가 바뀔 수 있다.
+REPLACEMENT = re.compile(r'replacement|recommended upgrade', re.I)
 
 
 def catalog_models(java):
@@ -84,24 +85,55 @@ def table_rows(page):
     return rows
 
 
-def deprecations(provider, models, page):
-    """폐기 페이지에서 카탈로그 모델이 폐기 대상으로 올라온 행.
+def deprecation_tables(page):
+    """공식 HTML·Gemini Markdown 응답의 표 경계를 보존한다."""
+    for table in re.findall(r'<table\b[^>]*>(.*?)</table>', page, re.S | re.I):
+        yield table_rows(table)
+    for table in re.findall(r'{% table %}(.*?){% /table %}', page, re.S):
+        rows = []
+        for row in re.split(r'^\s*---\s*$', table, flags=re.M):
+            cells = re.split(r'^ *\* ?', row, flags=re.M)[1:]
+            rows.append([' '.join(cell.split()) for cell in cells])
+        yield rows
 
-    마지막 열(권장 대체 모델)에만 나오는 경우는 대체 모델로 추천된 것이라 뺀다. 종료일도 대체 모델도 없는 행
-    (Gemini 수명 표의 'No shutdown date announced')은 폐기 대상이 아니다.
-    """
-    rows = table_rows(page)
-    if not rows:
+
+def deprecations(provider, models, page):
+    """대상 모델 열만 대조하며, 대체 모델이 없어도 공지된 종료일은 보고한다."""
+    tables = list(deprecation_tables(page))
+    if not tables:
         return [f'{provider} 폐기 페이지에서 표를 찾지 못함(페이지 구조 변경 확인 필요)']
     hits = []
-    for _, model in (m for m in models if m[0] == provider):
-        pattern = re.compile(r'(?<![\w.-])' + re.escape(model) + r'(?![\w.-])')
-        for cells in rows:
-            if len(cells) < 2 or not any(pattern.search(cell) for cell in cells[:-1]):
+    recognized = False
+    patterns = [(model, re.compile(r'(?<![\w.-])' + re.escape(model) + r'(?![\w.-])'))
+                for source, model in models if source == provider]
+    for rows in tables:
+        if not rows:
+            continue
+        header = rows[0]
+        model_column = next((i for i, cell in enumerate(header)
+                             if re.search(r'^(?:affected )?model(?:\b| /)', cell, re.I)), None)
+        shutdown = next((i for i, cell in enumerate(header)
+                         if re.search(r'shutdown|retirement', cell, re.I)), None)
+        replacement = next((i for i, cell in enumerate(header) if REPLACEMENT.search(cell)), None)
+        if model_column is None or shutdown is None or replacement is None:
+            if any(pattern.search(cell) for _, pattern in patterns for row in rows for cell in row):
+                hits.append(f'{provider} 폐기 표의 모델·종료일·대체 모델 열 확인 필요(페이지 구조 변경)')
+            continue
+        recognized = True
+        for cells in rows[1:]:
+            if len(cells) <= max(model_column, shutdown, replacement):
+                hits.append(f'{provider} 폐기 표의 셀 수 불일치(페이지 구조 변경 확인 필요)')
                 continue
-            if cells[-1] or not any(NO_SHUTDOWN in cell for cell in cells):
-                hits.append(f'`{provider}/{model}`: ' + ' | '.join(cells))
-    return hits
+            date = cells[shutdown].strip().lower()
+            announced = date not in ('', '-', 'n/a', 'no shutdown date announced')
+            if not announced and not cells[replacement]:
+                continue
+            for model, pattern in patterns:
+                if pattern.search(cells[model_column]):
+                    hits.append(f'`{provider}/{model}`: ' + ' | '.join(cells))
+    if not recognized and not hits:
+        hits.append(f'{provider} 폐기 표의 모델·종료일·대체 모델 열을 찾지 못함(페이지 구조 변경 확인 필요)')
+    return list(dict.fromkeys(hits))
 
 
 def report(diffs, hits):
@@ -117,7 +149,8 @@ def report(diffs, hits):
 
 
 def fetch(url):
-    request = urllib.request.Request(url, headers={'User-Agent': 'fruition-ai-price-drift'})
+    request = urllib.request.Request(url, headers={'User-Agent': 'fruition-ai-price-drift',
+                                                   'Accept': 'text/markdown' if url == DEPRECATION_URLS['gemini'] else '*/*'})
     with urllib.request.urlopen(request, timeout=60) as response:
         return response.read().decode('utf-8', errors='replace')
 
